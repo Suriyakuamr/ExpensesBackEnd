@@ -10,7 +10,11 @@ var builder = WebApplication.CreateBuilder(args);
 // Database
 var connStr = builder.Configuration.GetConnectionString("DefaultConnection")
     ?? throw new InvalidOperationException("DefaultConnection is missing.");
-builder.Services.AddDbContext<AppDbContext>(opt => opt.UseSqlServer(connStr));
+builder.Services.AddDbContext<AppDbContext>(opt =>
+    opt.UseSqlServer(connStr, sql => sql.EnableRetryOnFailure(
+        maxRetryCount: 5,
+        maxRetryDelay: TimeSpan.FromSeconds(10),
+        errorNumbersToAdd: null)));
 
 // Authentication
 var jwtKey = builder.Configuration["Jwt:Key"] ?? "ExpenseTrackerSuperSecretJwtKey_ChangeInProduction_2026!@#";
@@ -61,6 +65,7 @@ var app = builder.Build();
 
 // Ensure DB schema & default SuperAdmin are seeded without crashing host on transient/config errors
 string? startupDbError = null;
+bool isPlaceholderConnStr = connStr.Contains("<your-sql-server>", StringComparison.OrdinalIgnoreCase);
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
@@ -71,7 +76,7 @@ using (var scope = app.Services.CreateScope())
     }
     catch (Exception ex)
     {
-        startupDbError = ex.Message;
+        startupDbError = ex.InnerException != null ? $"{ex.Message} | Inner: {ex.InnerException.Message}" : ex.Message;
         logger.LogError(ex, "Database initialization/seeding failed during startup.");
     }
 }
@@ -89,6 +94,7 @@ app.MapGet("/api/health", () => Results.Ok(new
 {
     status = startupDbError == null ? "healthy" : "degraded",
     dbConnected = startupDbError == null,
+    isPlaceholderConnStr,
     dbError = startupDbError
 }));
 app.MapControllers();
