@@ -265,4 +265,26 @@ public class ExpenseTrackerTests : IClassFixture<CustomWebApplicationFactory>
         Assert.Contains(preview.Candidates, c => c.Amount == 1349m && c.IsSummaryRow);
         Assert.Contains(preview.Candidates, c => c.Amount == 2170m && c.IsSummaryRow);
     }
+
+    [Fact]
+    public async Task CategoryDelete_SucceedsWhenUnused_AndBlocksWhenExpensesExist()
+    {
+        var (client, _) = await RegisterAndAuthAsync("DelCat", $"delcat_{Guid.NewGuid()}@test.com");
+
+        var createResp = await client.PostAsJsonAsync("/api/categories", new CreateCategoryRequest("TempCat", "tag", "#6366f1"));
+        createResp.EnsureSuccessStatusCode();
+        var tempCat = await createResp.Content.ReadFromJsonAsync<CategoryDto>();
+
+        var delOk = await client.DeleteAsync($"/api/categories/{tempCat!.CategoryId}");
+        Assert.Equal(HttpStatusCode.NoContent, delOk.StatusCode);
+
+        // Create another category and attach an expense
+        var createResp2 = await client.PostAsJsonAsync("/api/categories", new CreateCategoryRequest("UsedCat", "tag", "#6366f1"));
+        createResp2.EnsureSuccessStatusCode();
+        var usedCat = await createResp2.Content.ReadFromJsonAsync<CategoryDto>();
+
+        await client.PostAsJsonAsync("/api/expenses", new CreateExpenseRequest(usedCat!.CategoryId, 100m, DateTime.Today, "Test", "UPI"));
+        var delBlocked = await client.DeleteAsync($"/api/categories/{usedCat.CategoryId}");
+        Assert.Equal(HttpStatusCode.BadRequest, delBlocked.StatusCode);
+    }
 }
