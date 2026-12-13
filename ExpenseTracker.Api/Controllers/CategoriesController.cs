@@ -1,0 +1,122 @@
+using System.Security.Claims;
+using ExpenseTracker.Api.Data;
+using ExpenseTracker.Api.Models;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+
+namespace ExpenseTracker.Api.Controllers;
+
+[ApiController]
+[Route("api/[controller]")]
+[Authorize]
+public class CategoriesController : ControllerBase
+{
+    private readonly AppDbContext _db;
+
+    public CategoriesController(AppDbContext db)
+    {
+        _db = db;
+    }
+
+    [HttpGet]
+    public async Task<ActionResult<List<CategoryDto>>> GetAll([FromQuery] bool includeInactive = true)
+    {
+        var userId = GetCurrentUserId();
+
+        var query = _db.Categories.Where(c => c.UserId == userId);
+        if (!includeInactive)
+            query = query.Where(c => c.IsActive);
+
+        var categories = await query
+            .Select(c => new CategoryDto(
+                c.CategoryId,
+                c.CategoryName,
+                c.Icon,
+                c.Color,
+                c.IsActive,
+                c.Expenses.Sum(e => (decimal?)e.Amount) ?? 0m,
+                c.Expenses.Count()
+            ))
+            .OrderBy(c => c.CategoryName)
+            .ToListAsync();
+
+        return Ok(categories);
+    }
+
+    [HttpPost]
+    public async Task<ActionResult<CategoryDto>> Create([FromBody] CreateCategoryRequest req)
+    {
+        var userId = GetCurrentUserId();
+        var name = req.CategoryName.Trim();
+
+        if (string.IsNullOrWhiteSpace(name))
+            return BadRequest(new { message = "Category name is required." });
+
+        var exists = await _db.Categories.AnyAsync(c =>
+            c.UserId == userId && c.CategoryName.ToLower() == name.ToLower());
+        if (exists)
+            return Conflict(new { message = $"Category '{name}' already exists." });
+
+        var cat = new Category
+        {
+            UserId = userId,
+            CategoryName = name,
+            Icon = string.IsNullOrWhiteSpace(req.Icon) ? "tag" : req.Icon.Trim(),
+            Color = string.IsNullOrWhiteSpace(req.Color) ? "#6366f1" : req.Color.Trim(),
+            IsActive = true
+        };
+
+        _db.Categories.Add(cat);
+        await _db.SaveChangesAsync();
+
+        return CreatedAtAction(nameof(GetAll), new CategoryDto(cat.CategoryId, cat.CategoryName, cat.Icon, cat.Color, cat.IsActive, 0m, 0));
+    }
+
+    [HttpPut("{id:int}")]
+    public async Task<ActionResult<CategoryDto>> Update(int id, [FromBody] UpdateCategoryRequest req)
+    {
+        var userId = GetCurrentUserId();
+        var cat = await _db.Categories.FirstOrDefaultAsync(c => c.CategoryId == id && c.UserId == userId);
+        if (cat == null) return NotFound();
+
+        var name = req.CategoryName.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+            return BadRequest(new { message = "Category name is required." });
+
+        var duplicate = await _db.Categories.AnyAsync(c =>
+            c.UserId == userId && c.CategoryId != id && c.CategoryName.ToLower() == name.ToLower());
+        if (duplicate)
+            return Conflict(new { message = $"Category '{name}' already exists." });
+
+        cat.CategoryName = name;
+        cat.Icon = string.IsNullOrWhiteSpace(req.Icon) ? cat.Icon : req.Icon.Trim();
+        cat.Color = string.IsNullOrWhiteSpace(req.Color) ? cat.Color : req.Color.Trim();
+        cat.IsActive = req.IsActive;
+
+        await _db.SaveChangesAsync();
+
+        var total = await _db.Expenses.Where(e => e.UserId == userId && e.CategoryId == id).SumAsync(e => (decimal?)e.Amount) ?? 0m;
+        var count = await _db.Expenses.CountAsync(e => e.UserId == userId && e.CategoryId == id);
+
+        return Ok(new CategoryDto(cat.CategoryId, cat.CategoryName, cat.Icon, cat.Color, cat.IsActive, total, count));
+    }
+
+    [HttpPatch("{id:int}/status")]
+    public async Task<IActionResult> ToggleStatus(int id, [FromBody] AdminToggleActiveRequest req)
+    {
+        var userId = GetCurrentUserId();
+        var cat = await _db.Categories.FirstOrDefaultAsync(c => c.CategoryId == id && c.UserId == userId);
+        if (cat == null) return NotFound();
+
+        cat.IsActive = req.IsActive;
+        await _db.SaveChangesAsync();
+        return Ok(new { cat.CategoryId, cat.IsActive });
+    }
+
+    private int GetCurrentUserId()
+    {
+        var idStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
+        return int.Parse(idStr!);
+    }
+}

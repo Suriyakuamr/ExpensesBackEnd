@@ -1,0 +1,223 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using ClosedXML.Excel;
+using ExpenseTracker.Api.Models;
+using Xunit;
+
+namespace ExpenseTracker.Tests;
+
+public class ExpenseTrackerTests : IClassFixture<CustomWebApplicationFactory>
+{
+    private readonly CustomWebApplicationFactory _factory;
+
+    public ExpenseTrackerTests(CustomWebApplicationFactory factory)
+    {
+        _factory = factory;
+    }
+
+    private async Task<(HttpClient Client, AuthResponse Auth)> RegisterAndAuthAsync(string name, string email)
+    {
+        var client = _factory.CreateClient();
+        var regResp = await client.PostAsJsonAsync("/api/auth/register", new RegisterRequest(name, email, "Password123!"));
+        regResp.EnsureSuccessStatusCode();
+        var auth = await regResp.Content.ReadFromJsonAsync<AuthResponse>();
+        Assert.NotNull(auth);
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", auth!.Token);
+        return (client, auth);
+    }
+
+    private async Task<HttpClient> LoginAdminAsync()
+    {
+        var client = _factory.CreateClient();
+        var resp = await client.PostAsJsonAsync("/api/auth/login", new LoginRequest("admin@expensetracker.local", "Admin@123"));
+        resp.EnsureSuccessStatusCode();
+        var auth = await resp.Content.ReadFromJsonAsync<AuthResponse>();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", auth!.Token);
+        return client;
+    }
+
+    [Fact]
+    public async Task Auth_RegisterAndLogin_Works()
+    {
+        var (_, auth) = await RegisterAndAuthAsync("Alice", $"alice_{Guid.NewGuid()}@test.com");
+        Assert.Equal("User", auth.User.Role);
+        Assert.True(auth.User.IsActive);
+    }
+
+    [Fact]
+    public async Task RoleBasedAuthorization_NormalUserCannotAccessAdmin_SuperAdminCan()
+    {
+        var (userClient, _) = await RegisterAndAuthAsync("Bob", $"bob_{Guid.NewGuid()}@test.com");
+        var forbiddenResp = await userClient.GetAsync("/api/admin/users");
+        Assert.Equal(HttpStatusCode.Forbidden, forbiddenResp.StatusCode);
+
+        var adminClient = await LoginAdminAsync();
+        var okResp = await adminClient.GetAsync("/api/admin/users");
+        Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task UserDataIsolation_CannotReadOrModifyOtherUsersExpenses()
+    {
+        var (clientA, _) = await RegisterAndAuthAsync("UserA", $"usera_{Guid.NewGuid()}@test.com");
+        var (clientB, _) = await RegisterAndAuthAsync("UserB", $"userb_{Guid.NewGuid()}@test.com");
+
+        var catsA = await clientA.GetFromJsonAsync<List<CategoryDto>>("/api/categories");
+        Assert.NotNull(catsA);
+        var petrolA = catsA!.First(c => c.CategoryName == "Petrol");
+
+        var createResp = await clientA.PostAsJsonAsync("/api/expenses", new CreateExpenseRequest(
+            petrolA.CategoryId, 400m, DateTime.Today, "Bike fuel", "UPI"));
+        createResp.EnsureSuccessStatusCode();
+        var created = await createResp.Content.ReadFromJsonAsync<ExpenseDto>();
+
+        // User B must not see or edit User A's expense
+        var listB = await clientB.GetFromJsonAsync<List<ExpenseDto>>("/api/expenses");
+        Assert.DoesNotContain(listB!, e => e.ExpenseId == created!.ExpenseId);
+
+        var getRespB = await clientB.GetAsync($"/api/expenses/{created!.ExpenseId}");
+        Assert.Equal(HttpStatusCode.NotFound, getRespB.StatusCode);
+    }
+
+    [Fact]
+    public async Task ExpenseCrud_And_CustomCategory_And_Summaries_CalculateAccurately()
+    {
+        var (client, _) = await RegisterAndAuthAsync("CalcUser", $"calc_{Guid.NewGuid()}@test.com");
+
+        // Create custom category
+        var catResp = await client.PostAsJsonAsync("/api/categories", new CreateCategoryRequest("Bike Maintenance", "wrench", "#f59e0b"));
+        catResp.EnsureSuccessStatusCode();
+        var customCat = await catResp.Content.ReadFromJsonAsync<CategoryDto>();
+        Assert.Equal("Bike Maintenance", customCat!.CategoryName);
+
+        var cats = await client.GetFromJsonAsync<List<CategoryDto>>("/api/categories");
+        var petrol = cats!.First(c => c.CategoryName == "Petrol");
+
+        var today = DateTime.Today;
+        await client.PostAsJsonAsync("/api/expenses", new CreateExpenseRequest(petrol.CategoryId, 400m, today, "Fuel", "UPI"));
+        await client.PostAsJsonAsync("/api/expenses", new CreateExpenseRequest(customCat.CategoryId, 850m, today, "Oil change", "Cash"));
+
+        var todaySummary = await client.GetFromJsonAsync<TodaySummaryDto>("/api/dashboard/today");
+        Assert.Equal(1250m, todaySummary!.TotalAmount);
+        Assert.Equal(2, todaySummary.TransactionCount);
+        Assert.Equal(850m, todaySummary.HighestExpense!.Amount);
+
+        var weekly = await client.GetFromJsonAsync<WeeklySummaryDto>("/api/dashboard/weekly");
+        Assert.True(weekly!.TotalAmount >= 1250m);
+
+        var monthly = await client.GetFromJsonAsync<MonthlySummaryDto>($"/api/dashboard/monthly?year={today.Year}&month={today.Month}");
+        Assert.Equal(1250m, monthly!.TotalAmount);
+
+        var yearly = await client.GetFromJsonAsync<YearlySummaryDto>($"/api/dashboard/yearly?year={today.Year}");
+        Assert.Equal(1250m, yearly!.TotalAmount);
+    }
+
+    [Fact]
+    public async Task ExcelImport_DetectsMonthsSummaryRowsAndDuplicates_AndRejectsInvalidFiles()
+    {
+        var (client, _) = await RegisterAndAuthAsync("ExcelUser", $"excel_{Guid.NewGuid()}@test.com");
+        var cats = await client.GetFromJsonAsync<List<CategoryDto>>("/api/categories");
+        var personalCare = cats!.First(c => c.CategoryName == "Personal Care");
+
+        // Build a 2026.xlsx-style workbook
+        using var wb = new XLWorkbook();
+        var ws = wb.Worksheets.Add("2026");
+        ws.Cell(1, 1).Value = "Description";
+        ws.Cell(1, 2).Value = "January";
+        ws.Cell(1, 3).Value = "February";
+        ws.Cell(1, 4).Value = "March";
+
+        ws.Cell(2, 1).Value = "Sallon";
+        ws.Cell(2, 2).Value = 150;
+        ws.Cell(3, 1).Value = "Finished.Recharged";
+        ws.Cell(3, 3).Value = 299;
+        ws.Cell(4, 1).Value = "Trip";
+        ws.Cell(4, 4).Value = 2000;
+        ws.Cell(5, 1).Value = "Petrol";
+        ws.Cell(5, 2).Value = 400;
+        ws.Cell(5, 3).Value = 500;
+        ws.Cell(5, 4).Value = 600;
+        ws.Cell(6, 1).Value = "Monthly Total";
+        ws.Cell(6, 2).Value = 550;
+
+        using var ms = new MemoryStream();
+        wb.SaveAs(ms);
+        var bytes = ms.ToArray();
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new ByteArrayContent(bytes), "file", "2026.xlsx");
+
+        var previewResp = await client.PostAsync("/api/import/preview", form);
+        previewResp.EnsureSuccessStatusCode();
+        var preview = await previewResp.Content.ReadFromJsonAsync<ExcelPreviewResponse>();
+
+        Assert.Contains("January", preview!.DetectedMonthColumns);
+        Assert.Contains(preview.Candidates, c => c.RawDescription == "Sallon" && c.Amount == 150m && !c.IsSummaryRow);
+        Assert.Contains(preview.Candidates, c => c.IsSummaryRow); // Petrol summary & Monthly Total flagged
+
+        // Confirm import of Sallon
+        var confirmReq = new ConfirmImportRequest(
+            "2026.xlsx",
+            preview.FileHash,
+            new List<ApprovedImportRow>
+            {
+                new(2, personalCare.CategoryId, 150m, new DateTime(2026, 1, 10), "Sallon", "UPI")
+            }
+        );
+        var confirmResp = await client.PostAsJsonAsync("/api/import/confirm", confirmReq);
+        confirmResp.EnsureSuccessStatusCode();
+        var result = await confirmResp.Content.ReadFromJsonAsync<ImportResultDto>();
+        Assert.Equal(1, result!.SuccessfulRecords);
+
+        // Duplicate detection on re-import
+        var dupResp = await client.PostAsJsonAsync("/api/import/confirm", confirmReq);
+        dupResp.EnsureSuccessStatusCode();
+        var dupResult = await dupResp.Content.ReadFromJsonAsync<ImportResultDto>();
+        Assert.Equal(0, dupResult!.SuccessfulRecords);
+        Assert.Equal(1, dupResult.FailedRecords);
+
+        // Invalid spreadsheet data
+        using var badForm = new MultipartFormDataContent();
+        badForm.Add(new ByteArrayContent(Encoding.UTF8.GetBytes("not an excel file")), "file", "bad.xlsx");
+        var badResp = await client.PostAsync("/api/import/preview", badForm);
+        Assert.Equal(HttpStatusCode.BadRequest, badResp.StatusCode);
+    }
+
+    [Fact]
+    public async Task AiAssistant_RecordsExpenseAndQueriesTotalsFromDb()
+    {
+        var (client, _) = await RegisterAndAuthAsync("AiUser", $"ai_{Guid.NewGuid()}@test.com");
+
+        var addResp = await client.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("I spent ₹400 on petrol today."));
+        addResp.EnsureSuccessStatusCode();
+        var addResult = await addResp.Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.False(addResult!.RequiresConfirmation);
+        Assert.Contains("400", addResult.Reply);
+
+        var queryResp = await client.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("How much did I spend on petrol this month?"));
+        queryResp.EnsureSuccessStatusCode();
+        var queryResult = await queryResp.Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.Contains("400", queryResult!.Reply);
+
+        var compareResp = await client.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("Compare this month with last month."));
+        compareResp.EnsureSuccessStatusCode();
+        var compareResult = await compareResp.Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.Contains("400", compareResult!.Reply);
+    }
+
+    [Fact]
+    public async Task GoogleAuth_StatusAndTokenIsolation_Works()
+    {
+        var (client, _) = await RegisterAndAuthAsync("GoogleUser", $"g_{Guid.NewGuid()}@test.com");
+        var statusResp = await client.GetAsync("/api/google/status");
+        statusResp.EnsureSuccessStatusCode();
+        var json = await statusResp.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(json.GetProperty("connected").GetBoolean());
+
+        var tokenResp = await client.GetAsync("/api/google/token");
+        Assert.Equal(HttpStatusCode.NotFound, tokenResp.StatusCode);
+    }
+}
