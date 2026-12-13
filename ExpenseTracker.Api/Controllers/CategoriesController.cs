@@ -33,18 +33,34 @@ public class CategoriesController : ControllerBase
         if (!includeInactive)
             query = query.Where(c => c.IsActive);
 
-        var categories = await query
-            .Select(c => new CategoryDto(
+        var cats = await query
+            .OrderBy(c => c.CategoryName)
+            .ToListAsync();
+
+        var totals = await _db.Expenses
+            .Where(e => e.UserId == userId)
+            .GroupBy(e => e.CategoryId)
+            .Select(g => new
+            {
+                CategoryId = g.Key,
+                Total = g.Sum(e => e.Amount),
+                Count = g.Count()
+            })
+            .ToDictionaryAsync(x => x.CategoryId);
+
+        var categories = cats.Select(c =>
+        {
+            totals.TryGetValue(c.CategoryId, out var t);
+            return new CategoryDto(
                 c.CategoryId,
                 c.CategoryName,
                 c.Icon,
                 c.Color,
                 c.IsActive,
-                c.Expenses.Sum(e => (decimal?)e.Amount) ?? 0m,
-                c.Expenses.Count()
-            ))
-            .OrderBy(c => c.CategoryName)
-            .ToListAsync();
+                t?.Total ?? 0m,
+                t?.Count ?? 0
+            );
+        }).ToList();
 
         return Ok(categories);
     }
