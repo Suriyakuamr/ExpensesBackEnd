@@ -24,6 +24,11 @@ public class CategoriesController : ControllerBase
     {
         var userId = GetCurrentUserId();
 
+        if (!await _db.Categories.AnyAsync(c => c.UserId == userId))
+        {
+            await Services.DefaultCategoriesSeeder.SeedUserCategoriesAsync(_db, userId);
+        }
+
         var query = _db.Categories.Where(c => c.UserId == userId);
         if (!includeInactive)
             query = query.Where(c => c.IsActive);
