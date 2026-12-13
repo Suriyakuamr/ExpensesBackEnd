@@ -135,6 +135,22 @@ public class CategoriesController : ControllerBase
         return Ok(new { cat.CategoryId, cat.IsActive });
     }
 
+    [HttpDelete("{id:int}")]
+    public async Task<IActionResult> Delete(int id)
+    {
+        var userId = GetCurrentUserId();
+        var cat = await _db.Categories.FirstOrDefaultAsync(c => c.CategoryId == id && c.UserId == userId);
+        if (cat == null) return NotFound();
+
+        var hasExpenses = await _db.Expenses.AnyAsync(e => e.UserId == userId && e.CategoryId == id);
+        if (hasExpenses)
+            return BadRequest(new { message = "Cannot delete a category that has recorded expenses. Deactivate it or remove its expenses first." });
+
+        _db.Categories.Remove(cat);
+        await _db.SaveChangesAsync();
+        return NoContent();
+    }
+
     private int GetCurrentUserId()
     {
         var idStr = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub");
