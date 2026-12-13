@@ -57,6 +57,10 @@ builder.Services.AddScoped<JwtService>();
 builder.Services.AddScoped<ExcelService>();
 builder.Services.AddScoped<AiAssistantService>();
 
+builder.Services.AddResponseCompression(options =>
+{
+    options.EnableForHttps = true;
+});
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
@@ -96,6 +100,7 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
+app.UseResponseCompression();
 app.UseCors("FrontendPolicy");
 app.UseAuthentication();
 app.UseAuthorization();
