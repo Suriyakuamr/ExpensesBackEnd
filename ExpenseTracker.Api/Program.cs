@@ -63,23 +63,32 @@ builder.Services.AddSwaggerGen();
 
 var app = builder.Build();
 
-// Ensure DB schema & default SuperAdmin are seeded without crashing host on transient/config errors
+// Seed DB schema & default SuperAdmin in the background so Kestrel binds within the IIS startup limit
+string dbStatus = "initializing";
 string? startupDbError = null;
 bool isPlaceholderConnStr = connStr.Contains("<your-sql-server>", StringComparison.OrdinalIgnoreCase);
-using (var scope = app.Services.CreateScope())
+
+app.Lifetime.ApplicationStarted.Register(() =>
 {
-    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
-    try
+    _ = Task.Run(async () =>
     {
-        await DefaultCategoriesSeeder.EnsureDatabaseSeededAsync(db);
-    }
-    catch (Exception ex)
-    {
-        startupDbError = ex.InnerException != null ? $"{ex.Message} | Inner: {ex.InnerException.Message}" : ex.Message;
-        logger.LogError(ex, "Database initialization/seeding failed during startup.");
-    }
-}
+        using var scope = app.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
+        try
+        {
+            await DefaultCategoriesSeeder.EnsureDatabaseSeededAsync(db);
+            dbStatus = "healthy";
+            startupDbError = null;
+        }
+        catch (Exception ex)
+        {
+            dbStatus = "degraded";
+            startupDbError = ex.InnerException != null ? $"{ex.Message} | Inner: {ex.InnerException.Message}" : ex.Message;
+            logger.LogError(ex, "Database initialization/seeding failed.");
+        }
+    });
+});
 
 if (app.Environment.IsDevelopment())
 {
@@ -92,8 +101,8 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/api/health", () => Results.Ok(new
 {
-    status = startupDbError == null ? "healthy" : "degraded",
-    dbConnected = startupDbError == null,
+    status = dbStatus,
+    dbConnected = dbStatus == "healthy",
     isPlaceholderConnStr,
     dbError = startupDbError
 }));
