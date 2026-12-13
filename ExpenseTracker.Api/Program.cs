@@ -59,11 +59,21 @@ builder.Services.AddSwaggerGen();
 
 var app = builder.Build();
 
-// Ensure DB schema & default SuperAdmin are seeded
+// Ensure DB schema & default SuperAdmin are seeded without crashing host on transient/config errors
+string? startupDbError = null;
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    await DefaultCategoriesSeeder.EnsureDatabaseSeededAsync(db);
+    var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
+    try
+    {
+        await DefaultCategoriesSeeder.EnsureDatabaseSeededAsync(db);
+    }
+    catch (Exception ex)
+    {
+        startupDbError = ex.Message;
+        logger.LogError(ex, "Database initialization/seeding failed during startup.");
+    }
 }
 
 if (app.Environment.IsDevelopment())
@@ -75,6 +85,12 @@ if (app.Environment.IsDevelopment())
 app.UseCors("FrontendPolicy");
 app.UseAuthentication();
 app.UseAuthorization();
+app.MapGet("/api/health", () => Results.Ok(new
+{
+    status = startupDbError == null ? "healthy" : "degraded",
+    dbConnected = startupDbError == null,
+    dbError = startupDbError
+}));
 app.MapControllers();
 
 app.Run();
