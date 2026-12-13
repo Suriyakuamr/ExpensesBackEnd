@@ -220,4 +220,49 @@ public class ExpenseTrackerTests : IClassFixture<CustomWebApplicationFactory>
         var tokenResp = await client.GetAsync("/api/google/token");
         Assert.Equal(HttpStatusCode.NotFound, tokenResp.StatusCode);
     }
+
+    [Fact]
+    public async Task ExcelImport_HandlesReal2026Layout_CompoundCellsAndSummaryRows()
+    {
+        var (client, _) = await RegisterAndAuthAsync("Real2026", $"real2026_{Guid.NewGuid()}@test.com");
+
+        using var wb = new XLWorkbook();
+        var ws = wb.Worksheets.Add("Sheet1");
+        ws.Cell(1, 1).Value = "JANUARY";
+        ws.Cell(1, 2).Value = "FEBRUARY";
+        ws.Cell(1, 3).Value = "OCTOBER";
+
+        ws.Cell(2, 1).Value = 300;
+        ws.Cell(2, 2).Value = "Sallon(100)";
+        ws.Cell(2, 3).Value = "1027 Sallon(122)";
+        ws.Cell(3, 1).Value = "50.Finished.Recharged(999)";
+        ws.Cell(3, 3).Value = "5266.3(Trip)";
+
+        // Row 4: unlabeled monthly total row (350, 100, 6415.3)
+        ws.Cell(4, 1).Value = 1349;
+        ws.Cell(4, 2).Value = 100;
+        ws.Cell(4, 3).Value = 6415.3;
+
+        // Row 5: Petrol summary row
+        ws.Cell(5, 1).Value = "Petrol: 2130";
+        ws.Cell(5, 2).Value = 2170;
+        ws.Cell(5, 3).Value = 1700;
+
+        using var ms = new MemoryStream();
+        wb.SaveAs(ms);
+
+        using var form = new MultipartFormDataContent();
+        form.Add(new ByteArrayContent(ms.ToArray()), "file", "2026.xlsx");
+
+        var previewResp = await client.PostAsync("/api/import/preview", form);
+        previewResp.EnsureSuccessStatusCode();
+        var preview = await previewResp.Content.ReadFromJsonAsync<ExcelPreviewResponse>();
+
+        Assert.Contains(preview!.Candidates, c => c.RawDescription == "Sallon" && c.Amount == 122m && !c.IsSummaryRow);
+        Assert.Contains(preview.Candidates, c => c.Amount == 1027m && !c.IsSummaryRow);
+        Assert.Contains(preview.Candidates, c => c.RawDescription == "Finished.Recharged" && c.Amount == 999m && !c.IsSummaryRow);
+        Assert.Contains(preview.Candidates, c => c.RawDescription == "Trip" && c.Amount == 5266.3m && !c.IsSummaryRow);
+        Assert.Contains(preview.Candidates, c => c.Amount == 1349m && c.IsSummaryRow);
+        Assert.Contains(preview.Candidates, c => c.Amount == 2170m && c.IsSummaryRow);
+    }
 }

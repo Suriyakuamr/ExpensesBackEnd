@@ -134,21 +134,53 @@ public class ExcelService
             bool rowIsSummary = SummaryKeywords.Any(k => joinedLower.Contains(k));
             string? summaryReason = rowIsSummary ? "Detected summary/total row" : null;
 
-            // Check if a row has a leading label like "Petrol" with multiple monthly numbers (category summary row)
+            // Check if a row has a leading label like "Petrol" or "Petrol: 2130" with multiple monthly numbers (category summary row)
             var firstCellText = ws.Cell(r, firstCol).GetFormattedString().Trim();
             if (!rowIsSummary && !string.IsNullOrEmpty(firstCellText))
             {
+                var leadingLabel = firstCellText.Split(':')[0].Trim();
                 var matchedCat = userCategories.FirstOrDefault(cat =>
-                    string.Equals(cat.CategoryName, firstCellText, StringComparison.OrdinalIgnoreCase));
+                    string.Equals(cat.CategoryName, leadingLabel, StringComparison.OrdinalIgnoreCase));
                 int numericCellsInRow = 0;
-                for (int c = firstCol + 1; c <= lastCol; c++)
+                for (int c = firstCol; c <= lastCol; c++)
                 {
-                    if (TryGetPositiveDecimal(ws.Cell(r, c), out _)) numericCellsInRow++;
+                    if (TryGetPositiveDecimal(ws.Cell(r, c), out _) || firstCellText.Contains(':')) numericCellsInRow++;
                 }
                 if (matchedCat != null && numericCellsInRow >= 3 && monthColMap.Count >= 2)
                 {
                     rowIsSummary = true;
                     summaryReason = $"Category summary row ({matchedCat.CategoryName})";
+                }
+            }
+
+            // Detect unlabeled monthly total rows (e.g. Row 32 where cell values equal column sums or use SUM formulas)
+            if (!rowIsSummary && monthColMap.Count >= 2)
+            {
+                int sumMatches = 0;
+                foreach (var colIdx in monthColMap.Keys)
+                {
+                    var totalCell = ws.Cell(r, colIdx);
+                    if (totalCell.HasFormula && totalCell.FormulaA1.Contains("SUM", StringComparison.OrdinalIgnoreCase))
+                    {
+                        sumMatches++;
+                        continue;
+                    }
+                    if (TryGetPositiveDecimal(totalCell, out var cellVal) && cellVal > 0)
+                    {
+                        decimal colAboveSum = 0;
+                        for (int prevR = headerRow + 1; prevR < r; prevR++)
+                        {
+                            foreach (var parsed in ParseCellEntries(ws.Cell(prevR, colIdx)))
+                                colAboveSum += parsed.Amount;
+                        }
+                        if (colAboveSum > 0 && Math.Abs(cellVal - colAboveSum) <= 1.0m)
+                            sumMatches++;
+                    }
+                }
+                if (sumMatches >= 2)
+                {
+                    rowIsSummary = true;
+                    summaryReason = "Monthly total row";
                 }
             }
 
@@ -158,37 +190,26 @@ public class ExcelService
                 var cell = ws.Cell(r, c);
                 bool hasFormulaSum = cell.HasFormula && cell.FormulaA1.Contains("SUM", StringComparison.OrdinalIgnoreCase);
 
-                if (!TryGetPositiveDecimal(cell, out var amount))
+                var entries = ParseCellEntries(cell);
+                if (entries.Count == 0) continue;
+
+                foreach (var entry in entries)
                 {
-                    // Also check inline text like "400 Petrol" or "Sallon 150"
-                    var rawStr = cell.GetFormattedString().Trim();
-                    var inlineMatch = Regex.Match(rawStr, @"^([^\d]*?)(\d+(?:\.\d{1,2})?)\s*(.*)$");
-                    if (inlineMatch.Success && decimal.TryParse(inlineMatch.Groups[2].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out var inlineAmt) && inlineAmt > 0)
+                    string description = entry.Description;
+                    if (string.IsNullOrWhiteSpace(description) && !string.IsNullOrEmpty(firstCellText) && !decimal.TryParse(firstCellText, out _) && c != firstCol)
                     {
-                        var desc = (inlineMatch.Groups[1].Value + " " + inlineMatch.Groups[3].Value).Trim();
-                        if (string.IsNullOrWhiteSpace(desc)) continue;
-
-                        AddCandidate(r, c, ws.Name, desc, inlineAmt, rowIsSummary || hasFormulaSum,
-                            hasFormulaSum ? "Contains SUM formula" : summaryReason);
+                        description = firstCellText;
                     }
-                    continue;
-                }
+                    else if (string.IsNullOrWhiteSpace(description) && c + 1 <= lastCol && !monthColMap.ContainsKey(c + 1))
+                    {
+                        var rightText = ws.Cell(r, c + 1).GetFormattedString().Trim();
+                        if (!string.IsNullOrEmpty(rightText) && !decimal.TryParse(rightText, out _))
+                            description = rightText;
+                    }
 
-                // Find description: check same-row non-numeric text (leftmost label or adjacent cell)
-                string description = string.Empty;
-                if (!string.IsNullOrEmpty(firstCellText) && !decimal.TryParse(firstCellText, out _) && c != firstCol)
-                {
-                    description = firstCellText;
+                    AddCandidate(r, c, ws.Name, description, entry.Amount, rowIsSummary || hasFormulaSum,
+                        hasFormulaSum ? "Contains SUM formula" : summaryReason);
                 }
-                else if (c + 1 <= lastCol)
-                {
-                    var rightText = ws.Cell(r, c + 1).GetFormattedString().Trim();
-                    if (!string.IsNullOrEmpty(rightText) && !decimal.TryParse(rightText, out _))
-                        description = rightText;
-                }
-
-                AddCandidate(r, c, ws.Name, description, amount, rowIsSummary || hasFormulaSum,
-                    hasFormulaSum ? "Contains SUM formula" : summaryReason);
             }
         }
 
@@ -485,6 +506,47 @@ public class ExcelService
                 return i + 1;
         }
         return null;
+    }
+
+    private static List<(decimal Amount, string Description)> ParseCellEntries(IXLCell cell)
+    {
+        var results = new List<(decimal, string)>();
+        if (TryGetPositiveDecimal(cell, out var directAmt))
+        {
+            results.Add((directAmt, string.Empty));
+            return results;
+        }
+
+        var raw = cell.GetFormattedString().Trim();
+        if (string.IsNullOrWhiteSpace(raw)) return results;
+
+        // 1. Match "5266.3(Trip)" -> amount before parentheses, description inside parentheses
+        var working = Regex.Replace(raw, @"(\d+(?:\.\d{1,2})?)\s*\(([A-Za-z][^)]*)\)", m =>
+        {
+            if (decimal.TryParse(m.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out var amt) && amt > 0)
+                results.Add((amt, m.Groups[2].Value.Trim()));
+            return " ";
+        });
+
+        // 2. Match "Sallon(100)" or "Finished. Recharged(999)" -> description before parentheses, amount inside
+        working = Regex.Replace(working, @"([A-Za-z][A-Za-z0-9\s\._-]*?)\s*\((\d+(?:\.\d{1,2})?)\)", m =>
+        {
+            if (decimal.TryParse(m.Groups[2].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out var amt) && amt > 0)
+                results.Add((amt, m.Groups[1].Value.Trim('.', ' ')));
+            return " ";
+        });
+
+        // 3. Match any remaining standalone numbers (e.g. "1027" in "1027 Sallon(122)", "50" in "50.Finished.Recharged(999)")
+        foreach (Match m in Regex.Matches(working, @"(?<!\d)(\d+(?:\.\d{1,2})?)(?!\d)"))
+        {
+            if (decimal.TryParse(m.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out var amt) && amt > 0)
+            {
+                var leftoverText = Regex.Replace(working, @"\d+(?:\.\d{1,2})?", "").Trim('.', ' ', ':');
+                results.Add((amt, results.Count == 0 && !string.IsNullOrWhiteSpace(leftoverText) ? leftoverText : string.Empty));
+            }
+        }
+
+        return results;
     }
 
     private static bool TryGetPositiveDecimal(IXLCell cell, out decimal value)
