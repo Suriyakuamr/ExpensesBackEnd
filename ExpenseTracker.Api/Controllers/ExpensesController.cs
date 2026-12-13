@@ -219,7 +219,7 @@ public class ExpensesController : ControllerBase
         string? search,
         string? paymentMethod)
     {
-        var query = _db.Expenses.Where(e => e.UserId == userId);
+        var query = _db.Expenses.AsNoTracking().Where(e => e.UserId == userId);
 
         if (startDate.HasValue)
             query = query.Where(e => e.ExpenseDate >= startDate.Value.Date);

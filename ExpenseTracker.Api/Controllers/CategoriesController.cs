@@ -19,17 +19,60 @@ public class CategoriesController : ControllerBase
         _db = db;
     }
 
+    private static readonly string[] ColorPalette =
+    {
+        "#f97316", "#ef4444", "#22c55e", "#ec4899", "#3b82f6",
+        "#8b5cf6", "#eab308", "#06b6d4", "#0ea5e9", "#f43f5e",
+        "#a855f7", "#14b8a6", "#d946ef", "#64748b", "#84cc16",
+        "#10b981", "#6366f1", "#f59e0b", "#e11d48", "#0284c7"
+    };
+
+    private async Task<string> GenerateUniqueColorAsync(int userId)
+    {
+        var usedColors = (await _db.Categories
+            .AsNoTracking()
+            .Where(c => c.UserId == userId)
+            .Select(c => c.Color.ToLower())
+            .ToListAsync()).ToHashSet();
+
+        foreach (var hex in ColorPalette)
+        {
+            if (!usedColors.Contains(hex.ToLowerInvariant()))
+                return hex;
+        }
+
+        // Golden-angle HSL fallback when all palette colors are taken
+        int index = usedColors.Count;
+        double hue = (index * 137.508) % 360.0;
+        return HslToHex(hue, 70, 50);
+    }
+
+    private static string HslToHex(double h, double s, double l)
+    {
+        s /= 100.0;
+        l /= 100.0;
+        double c = (1 - Math.Abs(2 * l - 1)) * s;
+        double x = c * (1 - Math.Abs((h / 60.0) % 2 - 1));
+        double m = l - c / 2.0;
+        double r = 0, g = 0, b = 0;
+        if (h < 60) { r = c; g = x; }
+        else if (h < 120) { r = x; g = c; }
+        else if (h < 180) { g = c; b = x; }
+        else if (h < 240) { g = x; b = c; }
+        else if (h < 300) { r = x; b = c; }
+        else { r = c; b = x; }
+        int ri = (int)Math.Round((r + m) * 255);
+        int gi = (int)Math.Round((g + m) * 255);
+        int bi = (int)Math.Round((b + m) * 255);
+        return $"#{ri:x2}{gi:x2}{bi:x2}";
+    }
+
     [HttpGet]
     public async Task<ActionResult<List<CategoryDto>>> GetAll([FromQuery] bool includeInactive = true)
     {
         var userId = GetCurrentUserId();
 
-        if (!await _db.Categories.AnyAsync(c => c.UserId == userId))
-        {
-            await Services.DefaultCategoriesSeeder.SeedUserCategoriesAsync(_db, userId);
-        }
-
-        var query = _db.Categories.Where(c => c.UserId == userId);
+        var query = _db.Categories.AsNoTracking().Where(c => c.UserId == userId);
         if (!includeInactive)
             query = query.Where(c => c.IsActive);
 
@@ -37,7 +80,14 @@ public class CategoriesController : ControllerBase
             .OrderBy(c => c.CategoryName)
             .ToListAsync();
 
+        if (cats.Count == 0 && !await _db.Categories.AsNoTracking().AnyAsync(c => c.UserId == userId))
+        {
+            await Services.DefaultCategoriesSeeder.SeedUserCategoriesAsync(_db, userId);
+            cats = await query.OrderBy(c => c.CategoryName).ToListAsync();
+        }
+
         var totals = await _db.Expenses
+            .AsNoTracking()
             .Where(e => e.UserId == userId)
             .GroupBy(e => e.CategoryId)
             .Select(g => new
@@ -79,12 +129,13 @@ public class CategoriesController : ControllerBase
         if (exists)
             return Conflict(new { message = $"Category '{name}' already exists." });
 
+        var uniqueColor = await GenerateUniqueColorAsync(userId);
         var cat = new Category
         {
             UserId = userId,
             CategoryName = name,
             Icon = string.IsNullOrWhiteSpace(req.Icon) ? "tag" : req.Icon.Trim(),
-            Color = string.IsNullOrWhiteSpace(req.Color) ? "#6366f1" : req.Color.Trim(),
+            Color = uniqueColor,
             IsActive = true
         };
 
@@ -112,7 +163,6 @@ public class CategoriesController : ControllerBase
 
         cat.CategoryName = name;
         cat.Icon = string.IsNullOrWhiteSpace(req.Icon) ? cat.Icon : req.Icon.Trim();
-        cat.Color = string.IsNullOrWhiteSpace(req.Color) ? cat.Color : req.Color.Trim();
         cat.IsActive = req.IsActive;
 
         await _db.SaveChangesAsync();

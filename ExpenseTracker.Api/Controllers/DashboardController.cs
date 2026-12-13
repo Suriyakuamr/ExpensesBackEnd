@@ -27,6 +27,7 @@ public class DashboardController : ControllerBase
         var targetDate = (date ?? DateTime.Today).Date;
 
         var expenses = await _db.Expenses
+            .AsNoTracking()
             .Include(e => e.Category)
             .Where(e => e.UserId == userId && e.ExpenseDate == targetDate)
             .OrderByDescending(e => e.Amount)
@@ -52,6 +53,7 @@ public class DashboardController : ControllerBase
         var weekEnd = weekStart.AddDays(6);
 
         var expenses = await _db.Expenses
+            .AsNoTracking()
             .Include(e => e.Category)
             .Where(e => e.UserId == userId && e.ExpenseDate >= weekStart && e.ExpenseDate <= weekEnd)
             .ToListAsync();
@@ -89,6 +91,7 @@ public class DashboardController : ControllerBase
         var prevEnd = monthStart.AddDays(-1);
 
         var expenses = await _db.Expenses
+            .AsNoTracking()
             .Include(e => e.Category)
             .Where(e => e.UserId == userId && e.ExpenseDate >= monthStart && e.ExpenseDate <= monthEnd)
             .ToListAsync();
@@ -121,6 +124,7 @@ public class DashboardController : ControllerBase
         var yearEnd = new DateTime(y, 12, 31);
 
         var expenses = await _db.Expenses
+            .AsNoTracking()
             .Include(e => e.Category)
             .Where(e => e.UserId == userId && e.ExpenseDate >= yearStart && e.ExpenseDate <= yearEnd)
             .ToListAsync();
@@ -157,6 +161,7 @@ public class DashboardController : ControllerBase
         var end = endDate.Date;
 
         var expenses = await _db.Expenses
+            .AsNoTracking()
             .Include(e => e.Category)
             .Where(e => e.UserId == userId && e.ExpenseDate >= start && e.ExpenseDate <= end)
             .OrderByDescending(e => e.ExpenseDate)
