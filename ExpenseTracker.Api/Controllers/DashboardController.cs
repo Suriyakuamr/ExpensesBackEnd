@@ -20,6 +20,92 @@ public class DashboardController : ControllerBase
         _db = db;
     }
 
+    [HttpGet("pie")]
+    public async Task<ActionResult<object>> GetPieChart(
+        [FromQuery] string period = "month",
+        [FromQuery] DateTime? startDate = null,
+        [FromQuery] DateTime? endDate = null)
+    {
+        var userId = GetCurrentUserId();
+        var today = DateTime.Today;
+        DateTime start;
+        DateTime end;
+        string periodLabel;
+
+        switch (period.Trim().ToLowerInvariant())
+        {
+            case "today":
+                start = today;
+                end = today;
+                periodLabel = $"Today ({today:dd MMM yyyy})";
+                break;
+            case "week":
+                int diff = (7 + (today.DayOfWeek - DayOfWeek.Monday)) % 7;
+                start = today.AddDays(-diff);
+                end = start.AddDays(6);
+                periodLabel = $"This Week ({start:dd MMM} - {end:dd MMM})";
+                break;
+            case "year":
+                start = new DateTime(today.Year, 1, 1);
+                end = new DateTime(today.Year, 12, 31);
+                periodLabel = $"Year {today.Year}";
+                break;
+            case "custom":
+                if (!startDate.HasValue || !endDate.HasValue)
+                    return BadRequest(new { message = "startDate and endDate are required for custom range." });
+                start = startDate.Value.Date;
+                end = endDate.Value.Date;
+                if (end < start)
+                    return BadRequest(new { message = "endDate cannot be earlier than startDate." });
+                periodLabel = $"{start:dd MMM yyyy} - {end:dd MMM yyyy}";
+                break;
+            default: // "month"
+                start = new DateTime(today.Year, today.Month, 1);
+                end = start.AddMonths(1).AddDays(-1);
+                periodLabel = today.ToString("MMMM yyyy");
+                break;
+        }
+
+        var expenses = await _db.Expenses
+            .AsNoTracking()
+            .Include(e => e.Category)
+            .Where(e => e.UserId == userId && e.Amount > 0 && e.ExpenseDate >= start && e.ExpenseDate <= end)
+            .ToListAsync();
+
+        var totalAmount = expenses.Sum(e => e.Amount);
+        var categories = expenses
+            .GroupBy(e => e.CategoryId)
+            .Select(g =>
+            {
+                var cat = g.First().Category;
+                var catTotal = g.Sum(x => x.Amount);
+                var pct = totalAmount > 0 ? Math.Round((catTotal / totalAmount) * 100m, 2) : 0m;
+                return new
+                {
+                    categoryId = g.Key,
+                    categoryName = string.IsNullOrWhiteSpace(cat?.CategoryName) ? "Other" : cat!.CategoryName,
+                    icon = cat?.Icon ?? "tag",
+                    color = string.IsNullOrWhiteSpace(cat?.Color) ? "#64748b" : cat!.Color,
+                    total = catTotal,
+                    count = g.Count(),
+                    percentage = pct
+                };
+            })
+            .OrderByDescending(c => c.total)
+            .ToList();
+
+        return Ok(new
+        {
+            period = period.ToLowerInvariant(),
+            periodLabel,
+            startDate = start,
+            endDate = end,
+            totalAmount,
+            transactionCount = expenses.Count,
+            categories
+        });
+    }
+
     [HttpGet("today")]
     public async Task<ActionResult<TodaySummaryDto>> GetToday([FromQuery] DateTime? date = null)
     {
