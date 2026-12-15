@@ -287,4 +287,103 @@ public class ExpenseTrackerTests : IClassFixture<CustomWebApplicationFactory>
         var delBlocked = await client.DeleteAsync($"/api/categories/{usedCat.CategoryId}");
         Assert.Equal(HttpStatusCode.BadRequest, delBlocked.StatusCode);
     }
+
+    [Fact]
+    public async Task PieChartEndpoint_CalculatesPercentagesAndFiltersCorrectly_AndHandlesEmptyData()
+    {
+        var (client, _) = await RegisterAndAuthAsync("PieUser", $"pie_{Guid.NewGuid()}@test.com");
+
+        // Empty data check
+        var emptyPie = await client.GetFromJsonAsync<JsonElement>("/api/dashboard/pie?period=month");
+        Assert.Equal(0m, emptyPie.GetProperty("totalAmount").GetDecimal());
+        Assert.Equal(0, emptyPie.GetProperty("categories").GetArrayLength());
+
+        var cats = await client.GetFromJsonAsync<List<CategoryDto>>("/api/categories");
+        var petrol = cats!.First(c => c.CategoryName == "Petrol");
+        var food = cats.First(c => c.CategoryName == "Food");
+        var shopping = cats.First(c => c.CategoryName == "Shopping");
+        var travel = cats.First(c => c.CategoryName == "Travel");
+
+        var today = DateTime.Today;
+        await client.PostAsJsonAsync("/api/expenses", new CreateExpenseRequest(petrol.CategoryId, 2000m, today, "Fuel", "UPI"));
+        await client.PostAsJsonAsync("/api/expenses", new CreateExpenseRequest(food.CategoryId, 1500m, today, "Lunch", "UPI"));
+        await client.PostAsJsonAsync("/api/expenses", new CreateExpenseRequest(shopping.CategoryId, 1000m, today, "Shoes", "Card"));
+        await client.PostAsJsonAsync("/api/expenses", new CreateExpenseRequest(travel.CategoryId, 500m, today, "Bus", "Cash"));
+
+        var pieToday = await client.GetFromJsonAsync<JsonElement>("/api/dashboard/pie?period=today");
+        Assert.Equal(5000m, pieToday.GetProperty("totalAmount").GetDecimal());
+        var pieCats = pieToday.GetProperty("categories").EnumerateArray().ToList();
+        Assert.Equal(4, pieCats.Count);
+        Assert.Equal("Petrol", pieCats[0].GetProperty("categoryName").GetString());
+        Assert.Equal(40m, pieCats[0].GetProperty("percentage").GetDecimal());
+        Assert.Equal(30m, pieCats[1].GetProperty("percentage").GetDecimal());
+        Assert.Equal(20m, pieCats[2].GetProperty("percentage").GetDecimal());
+        Assert.Equal(10m, pieCats[3].GetProperty("percentage").GetDecimal());
+
+        // Custom range filter check
+        var startStr = today.AddDays(-1).ToString("yyyy-MM-dd");
+        var endStr = today.ToString("yyyy-MM-dd");
+        var pieCustom = await client.GetFromJsonAsync<JsonElement>($"/api/dashboard/pie?period=custom&startDate={startStr}&endDate={endStr}");
+        Assert.Equal(5000m, pieCustom.GetProperty("totalAmount").GetDecimal());
+    }
+
+    [Fact]
+    public async Task AiAssistant_HandlesNaturalLanguageQueries_AndEnforcesAuthAndIsolation()
+    {
+        // Unauthenticated request must fail
+        var anonClient = _factory.CreateClient();
+        var unauthResp = await anonClient.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("How much did I spend today?"));
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
+
+        var (clientA, _) = await RegisterAndAuthAsync("AiUserA", $"aia_{Guid.NewGuid()}@test.com");
+        var (clientB, _) = await RegisterAndAuthAsync("AiUserB", $"aib_{Guid.NewGuid()}@test.com");
+
+        // Empty DB response
+        var emptyRes = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("Summary last 2 weeks expenses")))
+            .Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.Contains("no recorded expenses", emptyRes!.Reply, StringComparison.OrdinalIgnoreCase);
+
+        var catsA = await clientA.GetFromJsonAsync<List<CategoryDto>>("/api/categories");
+        var petrolA = catsA!.First(c => c.CategoryName == "Petrol");
+        var foodA = catsA.First(c => c.CategoryName == "Food");
+
+        await clientA.PostAsJsonAsync("/api/expenses", new CreateExpenseRequest(petrolA.CategoryId, 2000m, DateTime.Today, "Tank full", "UPI"));
+        await clientA.PostAsJsonAsync("/api/expenses", new CreateExpenseRequest(foodA.CategoryId, 600m, DateTime.Today.AddDays(-5), "Dinner", "UPI"));
+
+        // Last 2 weeks summary
+        var twoWeeks = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("Summary last 2 weeks expenses")))
+            .Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.Contains("2,600", twoWeeks!.Reply);
+
+        // Highest spending category
+        var highestCat = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("What is my highest spending category?")))
+            .Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.Contains("Petrol", highestCat!.Reply);
+
+        // Top 5 categories
+        var top5 = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("What are my top 5 expense categories?")))
+            .Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.Contains("Petrol", top5!.Reply);
+        Assert.Contains("Food", top5.Reply);
+
+        // Latest 5 transactions
+        var latest5 = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("Show my latest 5 transactions")))
+            .Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.Contains("2 transaction", latest5!.Reply);
+
+        // Highest individual expense
+        var highestExp = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("What was my highest individual expense?")))
+            .Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.Contains("2,000", highestExp!.Reply);
+
+        // Unknown question fallback
+        var unknown = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("Tell me a joke about bananas")))
+            .Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.Contains("didn't quite catch that", unknown!.Reply, StringComparison.OrdinalIgnoreCase);
+
+        // User B must not see User A's expenses
+        var userBRes = await (await clientB.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("How much did I spend today?")))
+            .Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.Contains("no recorded expenses", userBRes!.Reply, StringComparison.OrdinalIgnoreCase);
+    }
 }
