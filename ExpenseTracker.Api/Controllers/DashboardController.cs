@@ -163,6 +163,85 @@ public class DashboardController : ControllerBase
         ));
     }
 
+    [HttpGet("overview")]
+    public async Task<ActionResult<DashboardOverviewDto>> GetOverview()
+    {
+        var userId = GetCurrentUserId();
+        var today = Services.ExpenseToolsService.GetUserLocalToday();
+
+        var allExpenses = await _db.Expenses
+            .AsNoTracking()
+            .Include(e => e.Category)
+            .Where(e => e.UserId == userId)
+            .OrderByDescending(e => e.ExpenseDate)
+            .ThenByDescending(e => e.ExpenseId)
+            .ToListAsync();
+
+        var totalAllTime = allExpenses.Sum(e => e.Amount);
+        var todayItems = allExpenses.Where(e => e.ExpenseDate.Date == today).ToList();
+        var todayHighest = todayItems.OrderByDescending(e => e.Amount).FirstOrDefault();
+
+        int diff = (7 + (today.DayOfWeek - DayOfWeek.Monday)) % 7;
+        var weekStart = today.AddDays(-diff);
+        var weekEnd = weekStart.AddDays(6);
+        var weekItems = allExpenses.Where(e => e.ExpenseDate.Date >= weekStart && e.ExpenseDate.Date <= weekEnd).ToList();
+
+        var monthStart = new DateTime(today.Year, today.Month, 1);
+        var monthEnd = monthStart.AddMonths(1).AddDays(-1);
+        var prevStart = monthStart.AddMonths(-1);
+        var prevEnd = monthStart.AddDays(-1);
+
+        var monthItems = allExpenses.Where(e => e.ExpenseDate.Date >= monthStart && e.ExpenseDate.Date <= monthEnd).ToList();
+        var prevMonthTotal = allExpenses.Where(e => e.ExpenseDate.Date >= prevStart && e.ExpenseDate.Date <= prevEnd).Sum(e => e.Amount);
+        var monthTotal = monthItems.Sum(e => e.Amount);
+        var monthChangePct = prevMonthTotal > 0 ? Math.Round((monthTotal - prevMonthTotal) / prevMonthTotal * 100m, 2) : (monthTotal > 0 ? 100m : 0m);
+        var avgDailyThisMonth = Math.Round(monthTotal / Math.Max(1, today.Day), 2);
+        var monthTopCat = GroupByCategory(monthItems).FirstOrDefault();
+
+        var yearItems = allExpenses.Where(e => e.ExpenseDate.Year == today.Year).ToList();
+        var monthlyBreakdown = Enumerable.Range(1, 12)
+            .Select(m =>
+            {
+                var items = yearItems.Where(e => e.ExpenseDate.Month == m).ToList();
+                return new MonthlyBreakdownDto(m, CultureInfo.InvariantCulture.DateTimeFormat.GetAbbreviatedMonthName(m), items.Sum(x => x.Amount), items.Count);
+            })
+            .ToList();
+        var yearHighestMonth = monthlyBreakdown.OrderByDescending(m => m.Total).FirstOrDefault(m => m.Total > 0);
+
+        return Ok(new DashboardOverviewDto(
+            totalAllTime,
+            allExpenses.Count,
+            todayItems.Sum(e => e.Amount),
+            todayItems.Count,
+            todayHighest == null ? null : ToDto(todayHighest),
+            weekItems.Sum(e => e.Amount),
+            weekItems.Count,
+            monthTotal,
+            prevMonthTotal,
+            monthChangePct,
+            avgDailyThisMonth,
+            monthTopCat,
+            yearItems.Sum(e => e.Amount),
+            today.Year,
+            yearHighestMonth,
+            allExpenses.Take(8).Select(ToDto).ToList()));
+    }
+
+    [HttpGet("recent")]
+    public async Task<ActionResult<List<ExpenseDto>>> GetRecent([FromQuery] int take = 10)
+    {
+        var userId = GetCurrentUserId();
+        var items = await _db.Expenses
+            .AsNoTracking()
+            .Include(e => e.Category)
+            .Where(e => e.UserId == userId)
+            .OrderByDescending(e => e.ExpenseDate)
+            .ThenByDescending(e => e.ExpenseId)
+            .Take(Math.Clamp(take, 1, 50))
+            .ToListAsync();
+        return Ok(items.Select(ToDto).ToList());
+    }
+
     [HttpGet("monthly")]
     public async Task<ActionResult<MonthlySummaryDto>> GetMonthly([FromQuery] int? year = null, [FromQuery] int? month = null)
     {
@@ -170,6 +249,9 @@ public class DashboardController : ControllerBase
         var now = DateTime.Today;
         var y = year ?? now.Year;
         var m = month ?? now.Month;
+
+        if (y < 2000 || y > 2100 || m < 1 || m > 12)
+            return BadRequest(new { message = "Year must be 2000-2100 and month must be 1-12." });
 
         var monthStart = new DateTime(y, m, 1);
         var monthEnd = monthStart.AddMonths(1).AddDays(-1);
@@ -206,6 +288,9 @@ public class DashboardController : ControllerBase
     {
         var userId = GetCurrentUserId();
         var y = year ?? DateTime.Today.Year;
+        if (y < 2000 || y > 2100)
+            return BadRequest(new { message = "Year must be between 2000 and 2100." });
+
         var yearStart = new DateTime(y, 1, 1);
         var yearEnd = new DateTime(y, 12, 31);
 
@@ -245,6 +330,8 @@ public class DashboardController : ControllerBase
         var userId = GetCurrentUserId();
         var start = startDate.Date;
         var end = endDate.Date;
+        if (end < start)
+            return BadRequest(new { message = "endDate cannot be earlier than startDate." });
 
         var expenses = await _db.Expenses
             .AsNoTracking()

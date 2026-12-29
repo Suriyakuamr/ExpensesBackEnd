@@ -15,11 +15,15 @@ public class ExpensesController : ControllerBase
 {
     private readonly AppDbContext _db;
     private readonly ExcelService _excel;
+    private readonly ExcelReportService _excelReport;
+    private readonly AuditLogService _audit;
 
-    public ExpensesController(AppDbContext db, ExcelService excel)
+    public ExpensesController(AppDbContext db, ExcelService excel, ExcelReportService excelReport, AuditLogService audit)
     {
         _db = db;
         _excel = excel;
+        _excelReport = excelReport;
+        _audit = audit;
     }
 
     [HttpGet]
@@ -169,13 +173,25 @@ public class ExpensesController : ControllerBase
         [FromQuery] int? categoryId)
     {
         var userId = GetCurrentUserId();
-        var list = await BuildFilteredQuery(userId, startDate, endDate, categoryId, null, null)
-            .Include(e => e.Category)
-            .OrderByDescending(e => e.ExpenseDate)
-            .ToListAsync();
+        var reportType = startDate.HasValue && endDate.HasValue
+            ? "custom"
+            : (categoryId.HasValue ? "category" : "overall");
 
-        var bytes = _excel.ExportToExcel(list);
-        return File(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"expenses_{DateTime.UtcNow:yyyyMMdd}.xlsx");
+        try
+        {
+            var ds = await _excelReport.BuildReportDatasetAsync(
+                userId,
+                new ReportRequest(reportType, StartDate: startDate, EndDate: endDate, CategoryId: categoryId),
+                _db);
+            var bytes = _excelReport.GenerateWorkbook(ds);
+            await _audit.LogAsync(userId, "GenerateExcelReport", "ExpensesExport", ds.ReportType,
+                $"Period={ds.PeriodLabel}, Rows={ds.TotalTransactions}");
+            return File(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ds.FileName);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 
     [HttpGet("export/csv")]

@@ -3,6 +3,8 @@ using ExpenseTracker.Api.Data;
 using ExpenseTracker.Api.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.IdentityModel.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -54,8 +56,34 @@ builder.Services.AddCors(options =>
 // Services
 builder.Services.AddHttpClient();
 builder.Services.AddScoped<JwtService>();
+builder.Services.AddScoped<AuditLogService>();
 builder.Services.AddScoped<ExcelService>();
+builder.Services.AddScoped<ExcelReportService>();
+builder.Services.AddScoped<ExpenseToolsService>();
+builder.Services.AddScoped<McpClientService>();
+builder.Services.AddScoped<GoogleWorkspaceService>();
+builder.Services.AddScoped<ILlmClient, OpenAiCompatibleLlmClient>();
 builder.Services.AddScoped<AiAssistantService>();
+
+// Rate limiting for sensitive endpoints
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddFixedWindowLimiter("ai", opt =>
+    {
+        opt.Window = TimeSpan.FromMinutes(1);
+        opt.PermitLimit = 25;
+        opt.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+        opt.QueueLimit = 2;
+    });
+    options.AddFixedWindowLimiter("reports", opt =>
+    {
+        opt.Window = TimeSpan.FromMinutes(1);
+        opt.PermitLimit = 15;
+        opt.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+        opt.QueueLimit = 2;
+    });
+});
 
 builder.Services.AddResponseCompression(options =>
 {
@@ -102,6 +130,7 @@ if (app.Environment.IsDevelopment())
 
 app.UseResponseCompression();
 app.UseCors("FrontendPolicy");
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/api/health", () => Results.Ok(new

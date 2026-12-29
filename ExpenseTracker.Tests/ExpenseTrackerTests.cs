@@ -187,25 +187,29 @@ public class ExpenseTrackerTests : IClassFixture<CustomWebApplicationFactory>
     }
 
     [Fact]
-    public async Task AiAssistant_RecordsExpenseAndQueriesTotalsFromDb()
+    public async Task AiAssistant_ReturnsHonestUnavailableWhenNoLlmConfigured_AndConfirmsApprovedExpense()
     {
         var (client, _) = await RegisterAndAuthAsync("AiUser", $"ai_{Guid.NewGuid()}@test.com");
 
-        var addResp = await client.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("I spent ₹400 on petrol today."));
-        addResp.EnsureSuccessStatusCode();
-        var addResult = await addResp.Content.ReadFromJsonAsync<AiChatResponse>();
-        Assert.False(addResult!.RequiresConfirmation);
-        Assert.Contains("400", addResult.Reply);
+        // Without an LLM configured, assistant MUST NOT return fake regex answers
+        var chatResp = await client.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("How much did I spend on petrol this month?"));
+        chatResp.EnsureSuccessStatusCode();
+        var chatResult = await chatResp.Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.NotNull(chatResult);
+        Assert.True(chatResult!.IsError);
+        Assert.False(chatResult.AiConfigured);
 
-        var queryResp = await client.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("How much did I spend on petrol this month?"));
-        queryResp.EnsureSuccessStatusCode();
-        var queryResult = await queryResp.Content.ReadFromJsonAsync<AiChatResponse>();
-        Assert.Contains("400", queryResult!.Reply);
-
-        var compareResp = await client.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("Compare this month with last month."));
-        compareResp.EnsureSuccessStatusCode();
-        var compareResult = await compareResp.Content.ReadFromJsonAsync<AiChatResponse>();
-        Assert.Contains("400", compareResult!.Reply);
+        // Confirmed pending action still saves accurately using authenticated userId
+        var cats = await client.GetFromJsonAsync<List<CategoryDto>>("/api/categories");
+        var petrol = cats!.First(c => c.CategoryName == "Petrol");
+        var confirmResp = await client.PostAsJsonAsync("/api/ai/chat", new AiChatRequest(
+            "Confirm",
+            ConfirmAction: true,
+            PendingAction: new AiPendingAction("AddExpense", 400m, petrol.CategoryName, petrol.CategoryId, DateTime.Today, "Fuel", "UPI")));
+        confirmResp.EnsureSuccessStatusCode();
+        var confirmResult = await confirmResp.Content.ReadFromJsonAsync<AiChatResponse>();
+        Assert.False(confirmResult!.IsError);
+        Assert.Contains("400", confirmResult.Reply);
     }
 
     [Fact]
@@ -328,7 +332,7 @@ public class ExpenseTrackerTests : IClassFixture<CustomWebApplicationFactory>
     }
 
     [Fact]
-    public async Task AiAssistant_HandlesNaturalLanguageQueries_AndEnforcesAuthAndIsolation()
+    public async Task AiAssistant_EnforcesAuth_AndNeverFakesAnswersWhenUnconfigured()
     {
         // Unauthenticated request must fail
         var anonClient = _factory.CreateClient();
@@ -336,54 +340,24 @@ public class ExpenseTrackerTests : IClassFixture<CustomWebApplicationFactory>
         Assert.Equal(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
 
         var (clientA, _) = await RegisterAndAuthAsync("AiUserA", $"aia_{Guid.NewGuid()}@test.com");
-        var (clientB, _) = await RegisterAndAuthAsync("AiUserB", $"aib_{Guid.NewGuid()}@test.com");
 
-        // Empty DB response
-        var emptyRes = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("Summary last 2 weeks expenses")))
+        // Status endpoint honestly reports unconfigured when no LLM key is provided
+        var status = await clientA.GetFromJsonAsync<AiStatusDto>("/api/ai/status");
+        Assert.NotNull(status);
+        Assert.False(status!.Configured);
+
+        // Chat must return graceful error state instead of fabricated/regex answer
+        var res = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("Summary last 2 weeks expenses")))
             .Content.ReadFromJsonAsync<AiChatResponse>();
-        Assert.Contains("no recorded expenses", emptyRes!.Reply, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull(res);
+        Assert.True(res!.IsError);
+        Assert.False(res.AiConfigured);
 
-        var catsA = await clientA.GetFromJsonAsync<List<CategoryDto>>("/api/categories");
-        var petrolA = catsA!.First(c => c.CategoryName == "Petrol");
-        var foodA = catsA.First(c => c.CategoryName == "Food");
-
-        await clientA.PostAsJsonAsync("/api/expenses", new CreateExpenseRequest(petrolA.CategoryId, 2000m, DateTime.Today, "Tank full", "UPI"));
-        await clientA.PostAsJsonAsync("/api/expenses", new CreateExpenseRequest(foodA.CategoryId, 600m, DateTime.Today.AddDays(-5), "Dinner", "UPI"));
-
-        // Last 2 weeks summary
-        var twoWeeks = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("Summary last 2 weeks expenses")))
-            .Content.ReadFromJsonAsync<AiChatResponse>();
-        Assert.Contains("2,600", twoWeeks!.Reply);
-
-        // Highest spending category
-        var highestCat = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("What is my highest spending category?")))
-            .Content.ReadFromJsonAsync<AiChatResponse>();
-        Assert.Contains("Petrol", highestCat!.Reply);
-
-        // Top 5 categories
-        var top5 = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("What are my top 5 expense categories?")))
-            .Content.ReadFromJsonAsync<AiChatResponse>();
-        Assert.Contains("Petrol", top5!.Reply);
-        Assert.Contains("Food", top5.Reply);
-
-        // Latest 5 transactions
-        var latest5 = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("Show my latest 5 transactions")))
-            .Content.ReadFromJsonAsync<AiChatResponse>();
-        Assert.Contains("2 transaction", latest5!.Reply);
-
-        // Highest individual expense
-        var highestExp = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("What was my highest individual expense?")))
-            .Content.ReadFromJsonAsync<AiChatResponse>();
-        Assert.Contains("2,000", highestExp!.Reply);
-
-        // Unknown question fallback
-        var unknown = await (await clientA.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("Tell me a joke about bananas")))
-            .Content.ReadFromJsonAsync<AiChatResponse>();
-        Assert.Contains("didn't quite catch that", unknown!.Reply, StringComparison.OrdinalIgnoreCase);
-
-        // User B must not see User A's expenses
-        var userBRes = await (await clientB.PostAsJsonAsync("/api/ai/chat", new AiChatRequest("How much did I spend today?")))
-            .Content.ReadFromJsonAsync<AiChatResponse>();
-        Assert.Contains("no recorded expenses", userBRes!.Reply, StringComparison.OrdinalIgnoreCase);
+        // Tools endpoint requires auth and exposes all 18+ tools
+        var unauthTools = await anonClient.GetAsync("/api/ai/tools");
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthTools.StatusCode);
+        var tools = await clientA.GetFromJsonAsync<List<AiToolDefinitionDto>>("/api/ai/tools");
+        Assert.NotNull(tools);
+        Assert.True(tools!.Count >= 18);
     }
 }

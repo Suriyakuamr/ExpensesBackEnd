@@ -247,10 +247,16 @@ public record ImportHistoryDto(
 );
 
 // AI Assistant DTOs
+public record AiConversationMessage(
+    [Required] string Role, // "user" | "assistant"
+    [Required] string Content
+);
+
 public record AiChatRequest(
     [Required] string Message,
     bool ConfirmAction = false,
-    AiPendingAction? PendingAction = null
+    AiPendingAction? PendingAction = null,
+    List<AiConversationMessage>? History = null
 );
 
 public record AiPendingAction(
@@ -263,9 +269,165 @@ public record AiPendingAction(
     string? PaymentMethod
 );
 
+public record AiStructuredCardMetric(string Label, string Value, string? Subtext = null);
+
+public record AiStructuredCard(
+    string Title,
+    string Type, // "summary" | "comparison" | "categories" | "transactions"
+    List<AiStructuredCardMetric> Metrics,
+    List<object>? Rows = null
+);
+
 public record AiChatResponse(
     string Reply,
     bool RequiresConfirmation,
     AiPendingAction? PendingAction,
-    object? Data
+    object? Data,
+    bool IsError = false,
+    bool Retryable = false,
+    bool AiConfigured = true,
+    string? Provider = null,
+    string? Model = null,
+    List<string>? ToolsUsed = null,
+    List<string>? FollowUpSuggestions = null,
+    AiStructuredCard? Card = null
 );
+
+public record AiStatusDto(
+    bool Configured,
+    string Provider,
+    string Model,
+    string EndpointConfigured,
+    bool McpEnabled,
+    string? McpServerUrl,
+    string Message
+);
+
+public record AiToolDefinitionDto(
+    string Name,
+    string Description,
+    object ParametersSchema
+);
+
+public record AiToolCallRequest(
+    Dictionary<string, System.Text.Json.JsonElement>? Arguments
+);
+
+// Extended Dashboard Overview DTO
+public record DashboardOverviewDto(
+    decimal TotalAllTime,
+    int TotalTransactionsAllTime,
+    decimal TodayTotal,
+    int TodayCount,
+    ExpenseDto? TodayHighest,
+    decimal WeekTotal,
+    int WeekCount,
+    decimal MonthTotal,
+    decimal PreviousMonthTotal,
+    decimal MonthChangePercentage,
+    decimal AverageDailyThisMonth,
+    CategoryTotalDto? MonthTopCategory,
+    decimal YearTotal,
+    int Year,
+    MonthlyBreakdownDto? YearHighestMonth,
+    List<ExpenseDto> RecentTransactions
+);
+
+// Reports DTOs
+public record ReportRequest(
+    string ReportType = "monthly", // daily | weekly | monthly | yearly | category | custom | overall
+    DateTime? Date = null,
+    int? Year = null,
+    int? Month = null,
+    DateTime? StartDate = null,
+    DateTime? EndDate = null,
+    int? CategoryId = null
+);
+
+public record ReportCategoryRowDto(
+    string Category,
+    decimal TotalAmount,
+    decimal Percentage,
+    int TransactionCount,
+    decimal AverageAmount
+);
+
+public record ReportMonthlyRowDto(
+    int Year,
+    int Month,
+    string MonthLabel,
+    decimal TotalAmount,
+    decimal PreviousMonthAmount,
+    decimal Delta,
+    decimal PercentageChange,
+    int TransactionCount
+);
+
+public record ReportPreviewDto(
+    string ReportTitle,
+    string ReportType,
+    string PeriodLabel,
+    DateTime? StartDate,
+    DateTime? EndDate,
+    decimal TotalExpenses,
+    int TotalTransactions,
+    decimal AverageDailyExpense,
+    string HighestExpenseCategory,
+    decimal HighestExpenseCategoryAmount,
+    List<ReportCategoryRowDto> CategoryAnalysis,
+    List<ReportMonthlyRowDto> MonthlyAnalysis,
+    List<string> SheetsIncluded
+);
+
+public record GoogleReportExportResponse(
+    bool Success,
+    string? SpreadsheetId,
+    string? SpreadsheetUrl,
+    string? FileName,
+    string ReportType,
+    string PeriodLabel,
+    decimal TotalExpenses,
+    int TotalTransactions,
+    bool ExportVerified,
+    List<string> SheetNames,
+    string? Method = null,
+    string? ErrorCode = null,
+    string? Message = null,
+    bool FallbackAvailable = true
+);
+
+public record GoogleDriveFileDto(
+    string Id,
+    string Name,
+    string MimeType,
+    DateTime? ModifiedTime,
+    string? Size,
+    string? WebViewLink
+);
+
+public record GoogleStatusDto(
+    bool Configured,
+    bool Connected,
+    string? GoogleEmail,
+    DateTime? ExpiresAt,
+    bool IsExpired,
+    bool HasRefreshToken,
+    bool HasWriteScopes,
+    List<string> ConfiguredScopes,
+    string? Message = null
+);
+
+public record McpStatusDto(
+    bool Configured,
+    bool Connected,
+    string? ServerUrl,
+    string? ProtocolVersion,
+    int ToolCount,
+    string? Error = null
+);
+
+public record McpToolDto(
+    string Name,
+    string Description
+);
+
